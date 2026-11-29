@@ -24,7 +24,7 @@ local_rank = int(os.environ.get("LOCAL_RANK", 0))
 torch.cuda.set_device(local_rank)
 device = f"cuda:{local_rank}"
 
-IMG_H, IMG_W = 224, 224
+IMG_H, IMG_W = 128, 128
 
 def add_diffusion_noise(latents, tau):
     noise = torch.randn_like(latents)
@@ -81,7 +81,7 @@ def memory_frame(memory, cam, gt_fpv):
     return splat_points(xyz, rgb, valid, cam)[0].cpu()
 
 @torch.no_grad()
-def validate_fpv(model, vae, text_encoder, tokenizer, env, agent, env_name, rollout_steps, steps, shift, seed, camera_pose="Right", use_memory=True, residual=False):
+def validate_fpv(model, vae, text_encoder, tokenizer, env, agent, env_name, rollout_steps, steps, shift, seed, camera_pose="Right", use_memory=True, residual=None):
     """
     Autoregressive rollout: Model only sees its own predictions after frame 0 (live env, same protocol as validation.py)
     """
@@ -122,7 +122,11 @@ def validate_fpv(model, vae, text_encoder, tokenizer, env, agent, env_name, roll
         text_inputs = tokenizer(prompts_s, padding="max_length", max_length=128, truncation=True, return_tensors="pt").to(text_encoder.device)
         emb = text_encoder(**text_inputs).last_hidden_state.to(device=device, dtype=model.dtype)
 
-        curr_latents = predict_next_view_latents(model, curr_latents, emb, memory_latents=memory_latents, steps=steps, shift=shift, residual=residual)
+        out = predict_next_view_latents(model, curr_latents, emb, memory_latents=memory_latents, steps=steps, shift=shift, residual=False)
+        if residual:
+            curr_latents = (curr_latents.float() + residual * out.float()).to(curr_latents.dtype)
+        else:
+            curr_latents = out
 
         pred = decode_latents_to_views(vae, curr_latents)[:, 0].float() #images
         gt = torch.from_numpy(cv2.resize(next_fpv, (IMG_W, IMG_H), interpolation=cv2.INTER_AREA).transpose(2, 0, 1)).float().unsqueeze(0).to(device) / 255.0
@@ -277,8 +281,9 @@ def main(args):
                 _, cond_latents_t = add_diffusion_noise(curr_latents, ctx_lvl)
                 # noise, noisy_target_latents = add_diffusion_noise(target_latents, tau)
 
-                noise = torch.randn_like(target_latents) + (curr_latents if args.rfdm else 0)   # residual path ends at prev + ε
-                noisy_target_latents = (1.0 - tau) * target_latents + tau * noise
+                x0 = ((target_latents.float() - curr_latents.float()) / args.rfdm_scale).to(model.dtype) if args.rfdm else target_latents
+                noise = torch.randn_like(x0)
+                noisy_target_latents = (1.0 - tau) * x0 + tau * noise
 
                 # Memory
                 # memory_latents = torch.cat(memory, dim=2)
@@ -296,7 +301,7 @@ def main(args):
                 combined_latents = torch.cat([cond_latents_t, memory_latents_t, noisy_target_latents], dim=2).to(model.dtype)
 
                 # 5. Compute GT velocity: v_target = noise - x_0
-                target_velocity = noise - target_latents
+                target_velocity = noise - x0
 
                 # 6. Forward pass
                 timesteps = (tau.flatten() * 1000.0).to(dtype=model.dtype)
@@ -329,9 +334,13 @@ def main(args):
                     pred_latents = target_latents.clone()
                     if sf_flag.any():
                         with torch.no_grad():
-                            pred_latents[sf_flag] = predict_next_view_latents(
-                                model, curr_latents[sf_flag], prompt_embeds[sf_flag], memory_latents=memory_latents[sf_flag], steps=args.diffusion_steps, shift=args.shift, residual=args.rfdm)
+                            r = predict_next_view_latents(
+                                model, curr_latents[sf_flag], prompt_embeds[sf_flag], memory_latents=memory_latents[sf_flag], steps=args.diffusion_steps, shift=args.shift, residual=False)
+                            if args.rfdm:
+                                r = (curr_latents[sf_flag].float() + args.rfdm_scale * r.float()).to(pred_latents.dtype)
+                            pred_latents[sf_flag] = r
                     curr_latents = pred_latents
+
 
                 # memory.append(curr_latents) # Temp using 3D 
 
@@ -365,11 +374,10 @@ def main(args):
             print(f"\n[VALIDATION] Running autoregressive video rollouts for Epoch {epoch + 1}")
 
             for env_name in VAL_ENVS:
-                #env, agent = reg_dict[env_name](), agents.get(env_name, agents.get("Bipedal Walker"))
-                if cached: # replay a fixed cached clip (w/o Godot)
-                    if env_name not in buffer.env_names:
-                        print(f"  [skip] {env_name} not in the cached buffer"); continue
+                if cached and env_name in buffer.env_names:
                     env = agent = ReplayEnv(buffer, env_name, args.rollout_video_steps)
+                elif cached and args.hifi:
+                    print(f"  [skip] {env_name} not in the cached buffer"); continue
                 else:
                     env, agent = reg_dict[env_name](), agents.get(env_name, agents.get("Bipedal Walker"))
 
@@ -378,7 +386,7 @@ def main(args):
                     tokenizer, env, agent, env_name, 
                     args.rollout_video_steps, steps=args.diffusion_steps, 
                     shift=args.shift, seed=args.seed + 1000, 
-                    use_memory=args.use_memory, residual=args.rfdm
+                    use_memory=args.use_memory, residual=args.rfdm_scale if args.rfdm else None
                     )
                 # vid_fpv_vis = torch.stack([_annotate_frame_pose(f, "Right") for f in pred_video[0]]).unsqueeze(0) # pose overlay, as validation.py
                 # vid_gt_fpv_vis = torch.stack([_annotate_frame_pose(f, "Right") for f in gt_video[0]]).unsqueeze(0)
@@ -432,6 +440,7 @@ def parse_args():
     parser.add_argument("--use_memory", action="store_true", default=False, help="Condition on the memory 3D latents (lifted Top/Side/Rear + depth of frame t)")
     parser.add_argument("--log_gt", action="store_true", help="Also log the ground-truth validation videos (identical every epoch)")
     parser.add_argument("--rfdm", action="store_true", help="Residual flow (RFDM): noise endpoint = previous frame + eps")
+    parser.add_argument("--rfdm_scale", type=float, default=0.15, help="Std of z_{t+1} - z_t; RFDM residual is divided by it")
     return parser.parse_args()
 
 if __name__ == "__main__":

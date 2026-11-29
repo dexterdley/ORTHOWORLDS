@@ -109,7 +109,8 @@ def collect_rollouts(env, agent, buffer, n_steps, seed, env_name="Bipedal Walker
         depth_t = np.stack([cv2.resize(d, (buffer.img_w, buffer.img_h), interpolation=cv2.INTER_NEAREST)
                             for d in env.last_depth]).clip(-2, 2).astype(np.float16)
         if pose_hold <= 0:
-          current_pose = random.choice(["Center", "Up", "Down", "Left", "Right"])
+          # current_pose = random.choice(["Center", "Up", "Down", "Left", "Right"])
+          current_pose = "Center"
           pose_hold = random.randint(8, 16)
         else:
           pose_hold -= 1
