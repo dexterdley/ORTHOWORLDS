@@ -151,7 +151,7 @@ def train_ortho_trajectory_step(
     return total_loss, avg_per_view
 
 @torch.no_grad()
-def predict_next_view_latents(transformer, latents_t, prompt_embeds, memory_latents=None, steps=20, shift=3.0, residual=False):
+def predict_next_view_latents(transformer, latents_t, prompt_embeds, memory_latents=None, steps=20, shift=3.0, residual=False, noise_mu=None, noise_std=None):
     """
     Simultaneously denoises all 4 orthographic views at t+1 via reverse Euler Flow Matching.
     Input:
@@ -166,6 +166,9 @@ def predict_next_view_latents(transformer, latents_t, prompt_embeds, memory_late
     x_tau = torch.randn((b, c, num_views, h, w), device=latents_t.device, dtype=torch.float32)
     if residual:
         x_tau = x_tau + latents_t.float()
+
+    if noise_mu is not None and noise_std is not None:
+        x_tau = noise_mu.float() + noise_std.float() * x_tau
 
     # Shifted timestep schedule from 1.0 -> 0.0
     sigmas = torch.linspace(1.0, 0.0, steps + 1, device=latents_t.device, dtype=torch.float32)

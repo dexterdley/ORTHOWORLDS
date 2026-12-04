@@ -25,12 +25,19 @@ torch.cuda.set_device(local_rank)
 device = f"cuda:{local_rank}"
 IMG_H, IMG_W = 256, 256
 
-def add_diffusion_noise(x, tau, x_prev=None):
+'''
+Notes:
+Prior initialized gaussian is good eps ~ N(mu, std)
+Fourier as a way to maintain generated frequency components for drift consistency
+'''
+
+
+def add_diffusion_noise(x, tau, mu=None, sigma=None):
     noise = torch.randn_like(x)
-    if x_prev is not None:
-        x_t = (1.0 - tau) * x + tau * (noise + x_prev)
-    else:
-        x_t = (1.0 - tau) * x + tau * noise
+    if mu is not None and sigma is not None:
+        noise = mu + sigma * noise
+
+    x_t = (1.0 - tau) * x + tau * noise
     return noise, x_t
 
 def estimate_residual_scale(buffer, vae, n_batches=8, batch_size=16):
@@ -52,7 +59,6 @@ def validate_fpv(model, vae, text_encoder, tokenizer, env, agent, env_name, roll
     obs, _ = env.reset(seed=seed)
     obs = _skip_intro(env, env_name, obs)
     env.action_space.seed(seed)
-    beta = 0.9
 
     img_top, im_rear, im_side, im_fpv = env.render(camera_pose="Center")
     views = np.stack([cv2.resize(x, (IMG_W, IMG_H), interpolation=cv2.INTER_AREA).transpose(2, 0, 1) for x in [img_top, im_side, im_rear, im_fpv]])
@@ -64,7 +70,7 @@ def validate_fpv(model, vae, text_encoder, tokenizer, env, agent, env_name, roll
         memory = [curr_latents]
 
     memory_latents = curr_latents[:, :, :0]
-    momentum = torch.zeros_like(curr_latents, dtype=torch.float32)
+    prev_latents = curr_latents
 
     for s in range(rollout_steps):
         action = agent.predict(obs, deterministic=True)[0] if hasattr(agent, "predict") else env.action_space.sample()
@@ -79,16 +85,15 @@ def validate_fpv(model, vae, text_encoder, tokenizer, env, agent, env_name, roll
         text_inputs = tokenizer(prompts_s, padding="max_length", max_length=128, truncation=True, return_tensors="pt").to(text_encoder.device)
         emb = text_encoder(**text_inputs).last_hidden_state.to(device=device, dtype=model.dtype)
 
-        #curr_latents = predict_next_view_latents(model, curr_latents, emb, memory_latents=memory_latents, steps=steps, shift=shift, residual=residual)
-        pred = predict_next_view_latents(model, curr_latents, emb, memory_latents=memory_latents, steps=steps, shift=shift)
         if residual_scale is not None:
-            #curr_latents = (curr_latents.float() + residual_scale * pred.float()).to(pred.dtype)
-            prev = curr_latents.float()
-            curr_latents = (prev + residual_scale * (momentum + pred.float())).to(pred.dtype)
-            momentum = beta * momentum + (1 - beta) * (curr_latents.float() - prev) / residual_scale
-
+            stats = torch.cat([curr_latents, prev_latents], dim=1).float()
+            mu = stats.mean(dim=(1, 2, 3, 4), keepdim=True)
+            std = stats.std(dim=(1, 2, 3, 4), keepdim=True)
+            pred = predict_next_view_latents(model, curr_latents, emb, memory_latents=memory_latents, steps=steps, shift=shift, noise_mu=mu, noise_std=std)
+            prev_latents = curr_latents
+            curr_latents = (curr_latents.float() + residual_scale * pred.float()).to(pred.dtype)
         else:
-            curr_latents =  pred
+            curr_latents = predict_next_view_latents(model, curr_latents, emb, memory_latents=memory_latents, steps=steps, shift=shift)
 
         pred = decode_latents_to_views(vae, curr_latents)[:, 0].float() #images
         gt = torch.from_numpy(cv2.resize(next_fpv, (IMG_W, IMG_H), interpolation=cv2.INTER_AREA).transpose(2, 0, 1)).float().unsqueeze(0).to(device) / 255.0
@@ -166,7 +171,7 @@ def main(args):
     cosine = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps - 200, eta_min=args.lr * 0.1)
     scheduler = optim.lr_scheduler.SequentialLR(optimizer, [warmup, cosine], milestones=[200])
 
-    run_name = f"main_{'memory' if args.use_memory else 'no_mem_momentum'}{'_residual' if args.residual else ''}{'_hifi' if args.hifi else ''}_s{args.seed}"
+    run_name = f"main_{'memory_simple' if args.use_memory else 'no_mem'}{'prior_residual' if args.residual else ''}{'_hifi' if args.hifi else ''}_s{args.seed}"
     log_dir = f"./runs/{run_name}"
     ckpt_dir = f"./checkpoints/{run_name}"
 
@@ -208,7 +213,7 @@ def main(args):
             curr_latents = encode_views_to_latents(vae, views_t, out_dtype=model.dtype)
             
             memory = [curr_latents] # Temp Simplest memory (No 3D)
-            momentum = torch.zeros_like(curr_latents)
+            prev_latents = curr_latents
 
             # So pass the images into VAE to extract their latents, then build prompt
             for s in range(args.train_seq_len): # Unroll each sample in the training sequence
@@ -234,9 +239,14 @@ def main(args):
                 # 5. Add diffusion noise and Compute GT velocity: v_target = noise - x_0
                 _, cond_latents_t = add_diffusion_noise(curr_latents, ctx_lvl)
                 if args.residual:
-                    delta = (target_latents - curr_latents)/args.residual_scale
-                    x0 = (delta - momentum).to(model.dtype)
-                    noise, noisy_target_latents = add_diffusion_noise(x0, tau)
+                    x0 = (target_latents - curr_latents)/args.residual_scale
+
+                    # Simple running mu and sigma
+                    stats = torch.cat([curr_latents, prev_latents], dim=1).float()
+                    mu = stats.mean(dim=(1, 2, 3, 4), keepdim=True).to(curr_latents.dtype)
+                    std = stats.std(dim=(1, 2, 3, 4), keepdim=True).to(curr_latents.dtype)
+
+                    noise, noisy_target_latents = add_diffusion_noise(x0, tau, mu, std)
                     target_velocity = noise - x0
                 else:
                     noise, noisy_target_latents = add_diffusion_noise(target_latents, tau)
@@ -277,21 +287,18 @@ def main(args):
 
                 # 7. Self-forcing step, basically run inference during training and feed its own pred autoregressively
                 if not is_last_step:
-                    prev_latents = curr_latents
                     sf_flag = torch.rand(b, device=curr_latents.device) < curr_self_forcing_prob
                     pred_latents = target_latents.clone()
                     if sf_flag.any():
                         with torch.no_grad():
                             out = predict_next_view_latents(
-                                model, curr_latents[sf_flag], prompt_embeds[sf_flag], memory_latents=memory_latents[sf_flag], steps=args.diffusion_steps, shift=args.shift)
-                            pred_latents[sf_flag] = (curr_latents[sf_flag].float() + args.residual_scale * (momentum[sf_flag] + out.float()) ).to(out.dtype) if args.residual else out
+                                model, curr_latents[sf_flag], prompt_embeds[sf_flag], memory_latents=memory_latents[sf_flag], steps=args.diffusion_steps, shift=args.shift, noise_mu=mu[sf_flag], noise_std=std[sf_flag])
+                            pred_latents[sf_flag] = (curr_latents[sf_flag].float() + args.residual_scale * out.float()).to(out.dtype) if args.residual else out
                     curr_latents = pred_latents
-                    if args.residual:
-                        realized = (curr_latents.float() - prev_latents.float()) / args.residual_scale
-                        momentum = args.beta * momentum + (1 - args.beta) * realized
 
                 memory.append(curr_latents) # Using simplest memory
                 memory = memory[-8:]
+                prev_latents = curr_latents
 
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             optimizer.step()
@@ -384,7 +391,6 @@ def parse_args():
     parser.add_argument("--use_memory", action="store_true", default=False, help="Condition on the memory 3D latents (lifted Top/Side/Rear + depth of frame t)")
     parser.add_argument("--log_gt", action="store_true", help="Also log the ground-truth validation videos (identical every epoch)")
     parser.add_argument("--residual", action="store_true", help="Residual flow: noise endpoint = previous frame + eps")
-    parser.add_argument("--beta", type=float, default=0.9, help="EMA decay for latent momentum prior (1.0 = no momentum)")
     return parser.parse_args()
 
 if __name__ == "__main__":
